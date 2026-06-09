@@ -43,7 +43,7 @@ const (
 	minZoom        = 5 // z5-11 emit cluster aggregates; z9-14 emit individual points + links
 	maxZoom        = 14
 	clusterMaxZoom = 11 // cluster layer present in every tile from z5 through z11
-	pointMinZoom   = 9  // individual licence points start at z9
+	pointMinZoom   = 6  // individual licence points start at z9
 )
 
 type licenceRec struct {
@@ -53,9 +53,8 @@ type licenceRec struct {
 }
 
 type linkRec struct {
-	latA, lngA float64
-	latB, lngB float64
-	props      geojson.Properties
+	line  orb.LineString
+	props geojson.Properties
 }
 
 // tile coordinate (hilbert id)
@@ -287,13 +286,19 @@ func loadAndIndex(ctx context.Context, db *sql.DB, version string, log *slog.Log
 		setFloat(p, "antennaAzimuth", antennaAzimuth)
 		setFloat(p, "antennaGain", antennaGain)
 		setFrequencyBuckets(p, freq)
+
+		distMetres := haversineDistance(latA, lngA, latB, lngB)
+		setFloat(p, "distMetres", sql.NullFloat64{Float64: distMetres})
+		setFloat(p, "distKm", sql.NullFloat64{Float64: math.Round((distMetres/1000.0)*100) / 100})
 		p["latA"] = latA
 		p["lngA"] = lngA
 		p["latB"] = latB
 		p["lngB"] = lngB
 
 		recIdx := int32(len(idx.links))
-		idx.links = append(idx.links, linkRec{latA: latA, lngA: lngA, latB: latB, lngB: lngB, props: p})
+
+		segmented := segmentLine(latA, lngA, latB, lngB)
+		idx.links = append(idx.links, linkRec{line: segmented, props: p})
 
 		// Index links only at z9+; links don't render below pointMinZoom.
 		minLat := math.Min(latA, latB)
@@ -378,6 +383,7 @@ func writeTilesParallel(
 		for nextWrite < len(coords) && pending[nextWrite] != nil {
 			data := pending[nextWrite]
 			pending[nextWrite] = nil
+			currentTileIdx := nextWrite
 			nextWrite++
 
 			if len(data) == 0 {
@@ -387,7 +393,7 @@ func writeTilesParallel(
 				return nil, 0, fmt.Errorf("write tile data: %w", werr)
 			}
 			entries = append(entries, pm.EntryV3{
-				TileID:    coords[nextWrite-1].id,
+				TileID:    coords[currentTileIdx].id,
 				Offset:    tileDataLen,
 				Length:    uint32(len(data)),
 				RunLength: 1,
@@ -447,7 +453,10 @@ func (idx *tileIndex) encodeTile(tc tileCoord) []byte {
 		fc := geojson.NewFeatureCollection()
 		for _, i := range linkIdxs {
 			rec := &idx.links[i]
-			f := geojson.NewFeature(orb.LineString{{rec.lngA, rec.latA}, {rec.lngB, rec.latB}})
+			lineCopy := make(orb.LineString, len(rec.line))
+			copy(lineCopy, rec.line)
+
+			f := geojson.NewFeature(lineCopy)
 			f.Properties = rec.props
 			fc.Append(f)
 		}
@@ -457,7 +466,7 @@ func (idx *tileIndex) encodeTile(tc tileCoord) []byte {
 		// Clip projected line coordinates to the tile extent
 		// (plus a small buffer so endpoints at shared tile boundaries land at the same integer coordinate in both adjacent tiles, eliminating the pixel-gap that integer rounding causes).
 		const tileExtent = 4096
-		const tileBuffer = 64
+		const tileBuffer = 8192
 		clipBound := orb.Bound{
 			Min: orb.Point{-tileBuffer, -tileBuffer},
 			Max: orb.Point{tileExtent + tileBuffer, tileExtent + tileBuffer},
@@ -689,4 +698,44 @@ func setFrequencyBuckets(p geojson.Properties, n sql.NullString) {
 	}
 	p["frequencyHz"] = frequency
 	p["frequencyGhzFloor"] = int(math.Floor(frequency / 1e9))
+}
+
+func segmentLine(latA, lngA, latB, lngB float64) orb.LineString {
+	const maxStepDegrees = 0.02 // Roughly 2 kilometers.
+
+	distLat := latB - latA
+	distLng := lngB - lngA
+	dist := math.Hypot(distLat, distLng)
+
+	// If the line is short, just return the two points
+	if dist <= maxStepDegrees {
+		return orb.LineString{{lngA, latA}, {lngB, latB}}
+	}
+
+	numSteps := int(math.Ceil(dist / maxStepDegrees))
+	line := make(orb.LineString, numSteps+1)
+
+	for i := 0; i <= numSteps; i++ {
+		fraction := float64(i) / float64(numSteps)
+		lat := latA + fraction*distLat
+		lng := lngA + fraction*distLng
+		line[i] = orb.Point{lng, lat}
+	}
+	return line
+}
+
+// haversineDistance calculates the great-circle distance between two points in meters.
+func haversineDistance(lat1, lng1, lat2, lng2 float64) float64 {
+	const earthRadiusMeters = 6371000.0
+
+	phi1 := lat1 * math.Pi / 180.0
+	phi2 := lat2 * math.Pi / 180.0
+	deltaPhi := (lat2 - lat1) * math.Pi / 180.0
+	deltaLambda := (lng2 - lng1) * math.Pi / 180.0
+
+	a := math.Sin(deltaPhi/2)*math.Sin(deltaPhi/2) +
+		math.Cos(phi1)*math.Cos(phi2)*math.Sin(deltaLambda/2)*math.Sin(deltaLambda/2)
+	c := 2 * math.Atan2(math.Sqrt(a), math.Sqrt(1-a))
+
+	return earthRadiusMeters * c
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,17 @@ func (s *Service) Start(ctx context.Context) {
 	} else {
 		s.Log.Info("WTR data already present; skipping startup ingest",
 			"next_refresh", time.Now().Add(s.Interval).Format(time.RFC3339))
+	}
+
+	// Check if pmtiles file exists
+	if s.PMTilesPath != "" {
+		if _, err := os.Stat(s.PMTilesPath); os.IsNotExist(err) {
+			s.Log.Info("PMtiles file not found, creating...")
+			version := wtrdb.GetMeta(s.DB, "data_version")
+			if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, s.Log.WithGroup("pmtiles")); err != nil {
+				s.Log.Error("PMTiles build failed", "err", err)
+			}
+		}
 	}
 
 	ticker := time.NewTicker(s.Interval)
