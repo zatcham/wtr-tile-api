@@ -31,16 +31,15 @@ func main() {
 	defer db.Close()
 
 	ingester := &ingest.Service{
-		DB:       db,
-		Interval: cfg.RefreshInterval,
-		Log:      log.WithGroup("ingest"),
+		DB:          db,
+		Interval:    cfg.RefreshInterval,
+		Log:         log.WithGroup("ingest"),
+		PMTilesPath: cfg.PMTilesPath,
 	}
 
-	// Root context — cancelled on SIGINT/SIGTERM for graceful shutdown
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Ingest runs in the background; the HTTP server starts immediately.
 	// Tile requests during the first ingest get a 503 until data_version is set.
 	go ingester.Start(ctx)
 
@@ -48,6 +47,7 @@ func main() {
 		DB:             db,
 		Log:            log.WithGroup("api"),
 		AdminKey:       cfg.AdminKey,
+		PMTilesPath:    cfg.PMTilesPath,
 		TriggerRefresh: ingester.TriggerRefresh,
 	}
 
@@ -62,7 +62,6 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 	}
 
-	// Serve in a goroutine so we can wait for shutdown signal
 	go func() {
 		log.Info("HTTP server listening", "addr", cfg.ListenAddr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {

@@ -2,10 +2,6 @@ package api
 
 import "sync"
 
-// responseCache is an in-memory store of pre-marshaled tile JSON, keyed by
-// tile path. Entries are version-tagged so stale data from a previous ingest
-// is naturally skipped on the next read and overwritten on the next write.
-//
 // The cache is unbounded but flushes itself when it grows past maxEntries to
 // prevent indefinite memory growth on long-running servers.
 const maxCacheEntries = 3000

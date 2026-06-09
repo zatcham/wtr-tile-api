@@ -64,10 +64,30 @@ type LineGeometry struct {
 }
 
 type LinkProps struct {
-	LicenceNumber      string  `json:"licenceNumber"`
-	Licensee           *string `json:"licensee"`
-	Sector             *string `json:"sector"`
-	ProductDescription *string `json:"productDescription"`
+	LicenceNumber    string   `json:"licenceNumber"`
+	Sector           *string  `json:"sector"`
+	Class            *string  `json:"class"`
+	Licensee         *string  `json:"licensee"`
+	Frequency        *string  `json:"frequency"`
+	Ngr              *string  `json:"ngr"`
+	StationType      *string  `json:"stationType"`
+	ProductCode      *string  `json:"productCode"`
+	ProductDesc      *string  `json:"productDescription"`
+	LicenceIssueDate *string  `json:"licenceIssueDate"`
+	ChannelWidth     *string  `json:"channelWidth"`
+	HeightAsl        *string  `json:"heightAsl"`
+	AntennaAzimuth   *float64 `json:"antennaAzimuth"`
+	AntennaErp       *string  `json:"antennaErp"`
+	AntennaErpUnit   *string  `json:"antennaErpUnit"`
+	AntennaErpType   *string  `json:"antennaErpType"`
+	AntennaType      *string  `json:"antennaType"`
+	AntennaGain      *float64 `json:"antennaGain"`
+	AntennaDirection *string  `json:"antennaDirection"`
+	Status           *string  `json:"status"`
+	LatA             float64  `json:"latA"`
+	LngA             float64  `json:"lngA"`
+	LatB             float64  `json:"latB"`
+	LngB             float64  `json:"lngB"`
 }
 
 // Shared tile metadata

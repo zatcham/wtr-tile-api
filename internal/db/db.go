@@ -28,11 +28,9 @@ import (
 
 // SchemaVersion is incremented whenever the table structure changes.
 // On startup, if the stored version is older, all tables are dropped and recreated.
-// The ingestion service will then re-download and re-process the CSV automatically.
-const SchemaVersion = 4
+const SchemaVersion = 5
 
-// Open opens (or creates) the SQLite database at path, enables WAL mode,
-// and ensures all tables and indexes exist at the current SchemaVersion.
+// Open opens (or creates) the SQLite database at path, enables WAL mode, and ensures all tables and indexes exist at the current SchemaVersion.
 func Open(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -69,7 +67,7 @@ func Open(path string) (*sql.DB, error) {
 }
 
 func ensureSchema(db *sql.DB) error {
-	// Check stored schema version (table may not exist yet — that's fine).
+	// Check stored schema version (table may not exist yet... that's fine)
 	var current int
 	db.QueryRow("SELECT value FROM meta WHERE key='schema_version'").Scan(&current) //nolint:errcheck
 
@@ -137,7 +135,23 @@ func ensureSchema(db *sql.DB) error {
 			licence_number      TEXT    NOT NULL,
 			licensee            TEXT,
 			sector              TEXT,
+			class               TEXT,
+			frequency           TEXT,
+			ngr                 TEXT,
+			station_type        TEXT,
 			product_description TEXT,
+			licence_issue_date  TEXT,
+			product_code        TEXT,
+			channel_width       TEXT,
+			height_asl          TEXT,
+			antenna_azimuth     REAL,
+			antenna_erp         TEXT,
+			antenna_erp_unit    TEXT,
+			antenna_erp_type    TEXT,
+			antenna_type        TEXT,
+			antenna_gain        REAL,
+			antenna_direction   TEXT,
+			status              TEXT,
 			lat_a               REAL    NOT NULL,
 			lng_a               REAL    NOT NULL,
 			lat_b               REAL    NOT NULL,

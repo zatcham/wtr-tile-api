@@ -14,6 +14,7 @@ import (
 	"time"
 
 	wtrdb "github.com/zatcham/wtr-tile-api/internal/db"
+	"github.com/zatcham/wtr-tile-api/internal/pmtiles"
 )
 
 const csvURL = "https://static.ofcom.org.uk/static/radiolicensing/html/register/WTR.csv"
@@ -21,9 +22,10 @@ const csvURL = "https://static.ofcom.org.uk/static/radiolicensing/html/register/
 // Service downloads and ingests the WTR CSV, then triggers link detection.
 // Call Start in a goroutine; it blocks until ctx is cancelled.
 type Service struct {
-	DB       *sql.DB
-	Interval time.Duration
-	Log      *slog.Logger
+	DB          *sql.DB
+	Interval    time.Duration
+	Log         *slog.Logger
+	PMTilesPath string // if non-empty, rebuild the PMTiles archive after each ingest
 }
 
 // Start runs an immediate ingest (if no data exists) then repeats on Interval.
@@ -76,6 +78,13 @@ func (s *Service) run(ctx context.Context) {
 		s.Log.Error("link building failed", "err", err)
 		return
 	}
+
+	if s.PMTilesPath != "" {
+		if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, s.Log.WithGroup("pmtiles")); err != nil {
+			s.Log.Error("PMTiles build failed", "err", err)
+		}
+	}
+
 	s.Log.Info("WTR ingest complete", "version", version)
 }
 
@@ -279,7 +288,7 @@ func buildColIndex(header []string) colIndex {
 		issueDate:        find("license issue date", "licence issue date"),
 		productCode:      find("product code"),
 		channelWidth:     find("channel width"),
-		heightAsl:        find("height above sea level", "height above"),
+		heightAsl:        find("antenna height"),
 		antennaErpUnit:   find("antenna erp unit"),
 		antennaErpType:   find("antenna erp type"),
 		antennaErp:       find("antenna erp"),

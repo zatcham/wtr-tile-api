@@ -12,6 +12,7 @@ type Config struct {
 	RefreshInterval    time.Duration
 	AdminKey           string
 	MaxFeaturesPerTile int
+	PMTilesPath        string
 }
 
 func Load() Config {
@@ -21,6 +22,7 @@ func Load() Config {
 		RefreshInterval:    envDays("WTR_REFRESH_DAYS", 7),
 		AdminKey:           env("WTR_ADMIN_KEY", ""),
 		MaxFeaturesPerTile: envInt("WTR_MAX_FEATURES", 2000),
+		PMTilesPath:        env("WTR_PMTILES_PATH", "wtr.pmtiles"),
 	}
 }
 
