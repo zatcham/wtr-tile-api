@@ -5,11 +5,9 @@
 //
 // Performance strategy:
 //   - Load all licence and link records from SQLite in two bulk queries (one each).
-//   - Build an in-memory tile index (tileID → record indices) so no DB I/O happens
-//     during tile encoding.
+//   - Build an in-memory tile index (tileID → record indices) so no DB I/O happens during tile encoding.
 //   - Encode tiles in parallel using a worker pool (GOMAXPROCS workers).
-//   - Stream results to the temp file in Hilbert-ID order using a small ordered buffer,
-//     keeping peak memory proportional to the worker count, not the total tile count.
+//   - Stream results to the temp file in Hilbert-ID order using a small ordered buffer, keeping peak memory proportional to the worker count, not the total tile count.
 package pmtiles
 
 import (
@@ -79,10 +77,10 @@ type clusterAccumulator struct {
 }
 
 // Build queries the database for the given data version and writes a PMTiles archive to outputPath.
-func Build(ctx context.Context, db *sql.DB, version, outputPath string, log *slog.Logger) error {
+func Build(ctx context.Context, db *sql.DB, version, outputPath string, prevRecordCount, prevLinkCount int64, log *slog.Logger) error {
 	log.Info("PMTiles build starting", "version", version, "output", outputPath)
 
-	idx, coords, err := loadAndIndex(ctx, db, version, log)
+	idx, coords, err := loadAndIndex(ctx, db, version, nil, log)
 	if err != nil {
 		return fmt.Errorf("load: %w", err)
 	}
@@ -113,20 +111,56 @@ func Build(ctx context.Context, db *sql.DB, version, outputPath string, log *slo
 		return err
 	}
 
-	return writeMetaJSON(db, outputPath, log)
+	return writeMetaJSON(db, outputPath, prevRecordCount, prevLinkCount, log)
 }
 
-// writeMetaJSON writes a wtr-meta.json file alongside the PMTiles archive.
-// The file is named by replacing the .pmtiles extension (or appending -meta.json).
-func writeMetaJSON(db *sql.DB, pmtilesPath string, log *slog.Logger) error {
+// BuildDiff builds a PMTiles archive containing only licences whose licence_number is in newNums.
+func BuildDiff(ctx context.Context, db *sql.DB, version string, newNums map[string]struct{}, outputPath string, log *slog.Logger) error {
+	if len(newNums) == 0 {
+		return nil
+	}
+	log.Info("PMTiles diff build starting", "new_licences", len(newNums))
+
+	idx, coords, err := loadAndIndex(ctx, db, version, newNums, log)
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	if len(coords) == 0 {
+		log.Info("no diff tiles to generate")
+		return nil
+	}
+	sort.Slice(coords, func(i, j int) bool { return coords[i].id < coords[j].id })
+
+	tmpfile, err := os.CreateTemp("", "wtr-pmtiles-diff-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	defer os.Remove(tmpfile.Name())
+	defer tmpfile.Close()
+
+	entries, tileDataLen, err := writeTilesParallel(ctx, idx, coords, tmpfile, log)
+	if err != nil {
+		return fmt.Errorf("write tiles: %w", err)
+	}
+	log.Info("diff tiles encoded", "entries", len(entries), "bytes", tileDataLen)
+
+	return assemble(log, entries, tileDataLen, tmpfile, outputPath, version)
+}
+
+// writeMetaJSON writes a wtr-meta.json alongside the PMTiles archive, including delta fields.
+func writeMetaJSON(db *sql.DB, pmtilesPath string, prevRecord, prevLink int64, log *slog.Logger) error {
 	recordCount, _ := strconv.ParseInt(wtrdb.GetMeta(db, "record_count"), 10, 64)
 	linkCount, _ := strconv.ParseInt(wtrdb.GetMeta(db, "link_count"), 10, 64)
 	meta := map[string]any{
-		"dataVersion":  wtrdb.GetMeta(db, "data_version"),
-		"lastUpdated":  wtrdb.GetMeta(db, "last_updated"),
-		"recordCount":  recordCount,
-		"linkCount":    linkCount,
-		"csvSourceUrl": "https://static.ofcom.org.uk/static/radiolicensing/html/register/WTR.csv",
+		"dataVersion":     wtrdb.GetMeta(db, "data_version"),
+		"lastUpdated":     wtrdb.GetMeta(db, "last_updated"),
+		"recordCount":     recordCount,
+		"linkCount":       linkCount,
+		"lastRecordCount": prevRecord,
+		"lastLinkCount":   prevLink,
+		"recordDelta":     recordCount - prevRecord,
+		"linkDelta":       linkCount - prevLink,
+		"csvSourceUrl":    "https://static.ofcom.org.uk/static/radiolicensing/html/register/WTR.csv",
 	}
 
 	base := strings.TrimSuffix(pmtilesPath, filepath.Ext(pmtilesPath))
@@ -144,7 +178,8 @@ func writeMetaJSON(db *sql.DB, pmtilesPath string, log *slog.Logger) error {
 }
 
 // loadAndIndex bulk-loads all licence and link records from the DB, builds the per-tile index, and returns the list of non-empty tile coordinates.
-func loadAndIndex(ctx context.Context, db *sql.DB, version string, log *slog.Logger) (*tileIndex, []tileCoord, error) {
+// filter, if non-nil, restricts results to only licence numbers present in the map.
+func loadAndIndex(ctx context.Context, db *sql.DB, version string, filter map[string]struct{}, log *slog.Logger) (*tileIndex, []tileCoord, error) {
 	idx := &tileIndex{
 		licIdx:  make(map[uint64][]int32),
 		linkIdx: make(map[uint64][]int32),
@@ -186,6 +221,11 @@ func loadAndIndex(ctx context.Context, db *sql.DB, version string, log *slog.Log
 			&status, &lat, &lng,
 		); err != nil {
 			continue
+		}
+		if filter != nil {
+			if _, ok := filter[licNo]; !ok {
+				continue
+			}
 		}
 
 		p := geojson.Properties{"licenceNumber": licNo}
@@ -263,6 +303,11 @@ func loadAndIndex(ctx context.Context, db *sql.DB, version string, log *slog.Log
 			&status, &latA, &lngA, &latB, &lngB,
 		); err != nil {
 			continue
+		}
+		if filter != nil {
+			if _, ok := filter[licNo]; !ok {
+				continue
+			}
 		}
 
 		p := geojson.Properties{"licenceNumber": licNo}

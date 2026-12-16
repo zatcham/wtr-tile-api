@@ -32,7 +32,7 @@ type Service struct {
 // Start runs an immediate ingest (if no data exists) then repeats on Interval.
 func (s *Service) Start(ctx context.Context) {
 	if wtrdb.GetMeta(s.DB, "data_version") == "" {
-		s.run(ctx)
+		s.Run(ctx)
 	} else {
 		s.Log.Info("WTR data already present; skipping startup ingest",
 			"next_refresh", time.Now().Add(s.Interval).Format(time.RFC3339))
@@ -43,7 +43,9 @@ func (s *Service) Start(ctx context.Context) {
 		if _, err := os.Stat(s.PMTilesPath); os.IsNotExist(err) {
 			s.Log.Info("PMtiles file not found, creating...")
 			version := wtrdb.GetMeta(s.DB, "data_version")
-			if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, s.Log.WithGroup("pmtiles")); err != nil {
+			prevRecord, _ := strconv.ParseInt(wtrdb.GetMeta(s.DB, "record_count"), 10, 64)
+			prevLink, _ := strconv.ParseInt(wtrdb.GetMeta(s.DB, "link_count"), 10, 64)
+			if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, prevRecord, prevLink, s.Log.WithGroup("pmtiles")); err != nil {
 				s.Log.Error("PMTiles build failed", "err", err)
 			}
 		}
@@ -56,21 +58,35 @@ func (s *Service) Start(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.run(ctx)
+			s.Run(ctx)
 		}
 	}
 }
 
 // TriggerRefresh is called by the admin endpoint for an out-of-cycle refresh.
 func (s *Service) TriggerRefresh(ctx context.Context) {
-	go s.run(ctx)
+	go s.Run(ctx)
 }
 
 // Core ingest
 
-func (s *Service) run(ctx context.Context) {
+func (s *Service) Run(ctx context.Context) {
 	version := time.Now().UTC().Format(time.RFC3339)
 	s.Log.Info("WTR ingest starting", "version", version)
+
+	// Capture previous counts before overwriting; env vars take precedence (CI has fresh DB each run).
+	prevRecordCount := int64(0)
+	prevLinkCount := int64(0)
+	if v, ok := os.LookupEnv("LAST_RECORD_COUNT"); ok {
+		prevRecordCount, _ = strconv.ParseInt(v, 10, 64)
+	} else {
+		prevRecordCount, _ = strconv.ParseInt(wtrdb.GetMeta(s.DB, "record_count"), 10, 64)
+	}
+	if v, ok := os.LookupEnv("LAST_LINK_COUNT"); ok {
+		prevLinkCount, _ = strconv.ParseInt(v, 10, 64)
+	} else {
+		prevLinkCount, _ = strconv.ParseInt(wtrdb.GetMeta(s.DB, "link_count"), 10, 64)
+	}
 
 	body, err := download(ctx)
 	if err != nil {
@@ -79,7 +95,7 @@ func (s *Service) run(ctx context.Context) {
 	}
 	defer body.Close()
 
-	inserted, skipped, err := s.insertLicences(ctx, body, version)
+	inserted, skipped, newNums, oldNums, err := s.insertLicences(ctx, body, version)
 	if err != nil {
 		s.Log.Error("ingest failed", "err", err)
 		return
@@ -92,8 +108,22 @@ func (s *Service) run(ctx context.Context) {
 	}
 
 	if s.PMTilesPath != "" {
-		if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, s.Log.WithGroup("pmtiles")); err != nil {
+		if err := pmtiles.Build(ctx, s.DB, version, s.PMTilesPath, prevRecordCount, prevLinkCount, s.Log.WithGroup("pmtiles")); err != nil {
 			s.Log.Error("PMTiles build failed", "err", err)
+		}
+
+		addedNums := make(map[string]struct{})
+		for num := range newNums {
+			if _, existed := oldNums[num]; !existed {
+				addedNums[num] = struct{}{}
+			}
+		}
+		if len(addedNums) > 0 {
+			diffPath := strings.TrimSuffix(s.PMTilesPath, ".pmtiles") + "-diff.pmtiles"
+			s.Log.Info("building diff PMTiles", "new_licences", len(addedNums))
+			if err := pmtiles.BuildDiff(ctx, s.DB, version, addedNums, diffPath, s.Log.WithGroup("pmtiles")); err != nil {
+				s.Log.Error("diff PMTiles build failed", "err", err)
+			}
 		}
 	}
 
@@ -121,7 +151,21 @@ func download(ctx context.Context) (io.ReadCloser, error) {
 
 // Licence insertion
 
-func (s *Service) insertLicences(ctx context.Context, body io.Reader, version string) (inserted, skipped int64, err error) {
+func (s *Service) insertLicences(ctx context.Context, body io.Reader, version string) (inserted, skipped int64, newNums, oldNums map[string]struct{}, err error) {
+	// Snapshot licence numbers that exist before this ingest for diff detection.
+	oldNums = make(map[string]struct{})
+	if rows, qErr := s.DB.QueryContext(ctx, "SELECT DISTINCT licence_number FROM licences"); qErr == nil {
+		for rows.Next() {
+			var ln string
+			if rows.Scan(&ln) == nil {
+				oldNums[ln] = struct{}{}
+			}
+		}
+		rows.Close()
+	}
+
+	newNums = make(map[string]struct{})
+
 	// Ofcom CSVs are often latin-1; Go's encoding/csv works on byte streams so we read as-is.
 	// Non-ASCII characters in licensee names may render oddly but coordinates and licence numbers (the important fields) are always ASCII.
 	r := csv.NewReader(body)
@@ -130,13 +174,13 @@ func (s *Service) insertLicences(ctx context.Context, body io.Reader, version st
 
 	header, err := r.Read()
 	if err != nil {
-		return 0, 0, fmt.Errorf("read header: %w", err)
+		return 0, 0, nil, nil, fmt.Errorf("read header: %w", err)
 	}
 	idx := buildColIndex(header)
 
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -154,13 +198,13 @@ func (s *Service) insertLicences(ctx context.Context, body io.Reader, version st
 		     lat, lng, data_version)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 	defer licStmt.Close()
 
 	for {
 		if ctx.Err() != nil {
-			return 0, 0, ctx.Err()
+			return 0, 0, nil, nil, ctx.Err()
 		}
 
 		fields, readErr := r.Read()
@@ -179,8 +223,9 @@ func (s *Service) insertLicences(ctx context.Context, body io.Reader, version st
 			continue
 		}
 
+		licNum := field(fields, idx.licNo)
 		if _, err = licStmt.ExecContext(ctx,
-			field(fields, idx.licNo),
+			licNum,
 			nullable(field(fields, idx.sector)),
 			nullable(field(fields, idx.class)),
 			nullable(field(fields, idx.licensee)),
@@ -203,9 +248,10 @@ func (s *Service) insertLicences(ctx context.Context, body io.Reader, version st
 			lat, lng,
 			version,
 		); err != nil {
-			return 0, 0, fmt.Errorf("insert licence: %w", err)
+			return 0, 0, nil, nil, fmt.Errorf("insert licence: %w", err)
 		}
 		inserted++
+		newNums[licNum] = struct{}{}
 
 		if inserted%10_000 == 0 {
 			s.Log.Debug("ingest progress", "inserted", inserted)
@@ -215,31 +261,31 @@ func (s *Service) insertLicences(ctx context.Context, body io.Reader, version st
 	// Remove old version rows atomically before commit
 	if _, err = tx.ExecContext(ctx,
 		"DELETE FROM licences WHERE data_version != ?", version); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 	if _, err = tx.ExecContext(ctx,
 		"DELETE FROM licences_rtree WHERE id NOT IN (SELECT id FROM licences)"); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 
 	// Populate R-tree for the new data (inside same transaction)
 	if _, err = tx.ExecContext(ctx, `
 		INSERT INTO licences_rtree(id, min_lat, max_lat, min_lng, max_lng)
 		SELECT id, lat, lat, lng, lng FROM licences WHERE data_version = ?`, version); err != nil {
-		return 0, 0, fmt.Errorf("populate licences_rtree: %w", err)
+		return 0, 0, nil, nil, fmt.Errorf("populate licences_rtree: %w", err)
 	}
 
 	if err = wtrdb.SetMeta(s.DB, tx, "data_version", version); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 	if err = wtrdb.SetMeta(s.DB, tx, "last_updated", version); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 	if err = wtrdb.SetMeta(s.DB, tx, "record_count", strconv.FormatInt(inserted, 10)); err != nil {
-		return 0, 0, err
+		return 0, 0, nil, nil, err
 	}
 
-	return inserted, skipped, tx.Commit()
+	return inserted, skipped, newNums, oldNums, tx.Commit()
 }
 
 // resolveLocation tries the explicit Latitude(Deg)/Longitude(Deg) columns first, then falls back to NGR conversion.
